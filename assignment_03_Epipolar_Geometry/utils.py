@@ -21,9 +21,14 @@ def get_normalization_matrix(x):
     # --------------------------------------------------------------
 
     # Get centroid and mean-distance to centroid
+    centroid = np.mean(x[:2, :], axis=1) 
+    x_centered = x[:2, :] - centroid[:, np.newaxis] # move all pixel to the center
+    scale = np.sqrt(2) / np.mean(np.linalg.norm(x_centered, axis=0))    # scalefactor that avg. distance of points from the origin is sqrt(2)
+    T = np.array([[scale, 0, -scale*centroid[0]],
+                    [0, scale, -scale*centroid[1]],
+                    [0, 0, 1]])
 
     return T
-
 
 def eight_points_algorithm(x1, x2, normalize=True):
     """
@@ -38,25 +43,39 @@ def eight_points_algorithm(x1, x2, normalize=True):
 
     if normalize:
         # Construct transformation matrices to normalize the coordinates
-        # TODO
+        T1 = get_normalization_matrix(x1)
+        T2 = get_normalization_matrix(x2)
 
         # Normalize inputs
-        # TODO
-        pass
+        x1_norm = T1 @ x1  # apply T to all points
+        x2_norm = T2 @ x2  # apply T to all points
+
+
+    else:
+        x1_norm = x1
+        x2_norm = x2
 
     # Construct matrix A encoding the constraints on x1 and x2
-    # TODO
+    A = np.zeros((N, 9))
+    for i in range(N):
+        u1, v1 = x1_norm[0, i], x1_norm[1, i]
+        u2, v2 = x2_norm[0, i], x2_norm[1, i]
+        A[i] = [u2*u1, u2*v1, u2, v2*u1, v2*v1, v2, u1, v1, 1]
+
 
     # Solve for f using SVD
-    # TODO
+    _, _, Vt = np.linalg.svd(A)
+    f = Vt[-1]  # last row of V^T corresponds to smallest singular value
+    F = f.reshape(3, 3)
 
     # Enforce that rank(F)=2
-    # TODO
+    U, S, Vt = np.linalg.svd(F)
+    S[2] = 0  # set smallest singular value to zero
+    F = U @ np.diag(S) @ Vt
 
     if normalize:
         # Transform F back
-        # TODO
-        pass
+        F = T2.T @ F @ T1
 
     return F
 
@@ -68,8 +87,10 @@ def right_epipole(F):
     """
 
     # The epipole is the null space of F (F * e = 0)
-    # TODO
-
+    _, _, Vt = np.linalg.svd(F)
+    e = Vt[-1]            # last row of Vt is the right null vector
+    e = e / e[2]          # normalize homogeneous coordinate
+    
     return e
 
 
@@ -78,23 +99,94 @@ def plot_epipolar_line(im, F, x, e, ax = None):
     Plot the epipole and epipolar line F*x=0 in an image. F is the fundamental matrix
     and x a point in the other image.
     """
-    m, n = im.shape[:2]
-    # TODO
-    
+    m, n = im.shape[:2]  # image size
+
+    # Compute epipolar line l = F*x
+    l = F @ x
+    a, b, c = l
+
+    points = []
+
+    # Check intersections with image borders
+    if b != 0:
+        y_left = -c / b
+        y_right = -(a*(n-1) + c)/b
+        if 0 <= y_left < m:
+            points.append((0, y_left))
+        if 0 <= y_right < m:
+            points.append((n-1, y_right))
+    if a != 0:
+        x_top = -c / a
+        x_bottom = -(b*(m-1) + c)/a
+        if 0 <= x_top < n:
+            points.append((x_top, 0))
+        if 0 <= x_bottom < n:
+            points.append((x_bottom, m-1))
+
+    # Need at least two points to plot the line
+    if len(points) < 2:
+        return
+
     if ax is None:
-        ax = plt
-    ax.plot( )#TODO
+        ax = plt.gca()
+
+    # Plot epipolar line
+    ax.plot([points[0][0], points[1][0]], [points[0][1], points[1][1]], linewidth=2)
+
+    # Plot epipole if inside image
+    epipole_x = e[0] / e[2]
+    epipole_y = e[1] / e[2]
+    if 0 <= epipole_x < n and 0 <= epipole_y < m:
+        ax.plot(epipole_x, epipole_y, 'ro', markersize=6)
+
+    # Set axis limits
+    ax.set_xlim(0, n)
+    ax.set_ylim(m, 0)  # flip y-axis for image coordinates
+    ax.axis('off')
 
 
 def ransac(x1, x2, threshold, num_steps=1000, random_seed=42):
     if random_seed is not None:
         np.random.seed(random_seed)  # we are using a random seed to make the results reproducible
-    # TODO setup variables
+    # setup variables
+
+    N = x1.shape[1]
+    best_F = None
+    best_inliers = None
+    max_inliers = 0
+
     for _ in range(num_steps):
-        pass # TODO main loop
-    # TODO calculate initial inliers with with the best candidate points
-    # TODO estimate F with all the inliers
-    # TODO find final inliers with F
+
+        # Sample 8 random correspondences
+        idx = np.random.choice(N, 8, replace=False)
+        x1_sample = x1[:, idx]
+        x2_sample = x2[:, idx]
+
+        # Compute candidate F using 8-point algo
+        F_candidate = eight_points_algorithm(x1_sample, x2_sample, normalize=True)
+
+        # Compute symmetric epipolar distance
+        l2 = (F_candidate @ x1)     # epipolar lines in image 2
+
+        # error = |x2^T * F * x1|
+        errors = np.abs(np.sum(x2 * l2, axis=0)) # epipolar constraint error
+
+        # Determine inliers
+        inliers = errors < threshold
+        count = inliers.sum()
+
+        if count > max_inliers:
+            max_inliers = count
+            best_F = F_candidate
+            best_inliers = inliers.copy()
+
+    # Re-estimate F with all the inliers
+    F = eight_points_algorithm(x1[:, best_inliers], x2[:, best_inliers], normalize=True)
+
+    # find final inliers with F
+    errors = np.abs(np.sum(x2 * (F @ x1), axis=0))
+    inliers = errors < threshold
+
     return F, inliers  # F is estimated fundamental matrix and inliers is an indicator (boolean) numpy array
 
 
@@ -109,7 +201,36 @@ def decompose_essential_matrix(E, x1, x2):
     tl = np.array([[0, 0, 0]]).T
     Pl = np.concatenate((Rl, tl), axis=1)
 
-    # TODO: Compute possible rotations and translations
+    # Compute possible rotations and translations
+
+    # SVD of E, extracxt rotation and translation
+    U, S, Vt = np.linalg.svd(E)
+
+    # Ensure proper rotation (det(R)=+1)
+    if np.linalg.det(U) < 0:
+        U *= -1
+    if np.linalg.det(Vt) < 0:
+        Vt *= -1
+
+    # Two possible rotations
+    W = np.array([[0, -1, 0],       # W = fixed 90° rotation matrix
+                  [1,  0, 0],
+                  [0,  0, 1]])
+
+    R1 = U @ W @ Vt
+    R2 = U @ W.T @ Vt
+
+    # Make sure rotations are proper (det=1)
+    if np.linalg.det(R1) < 0:
+        R1 *= -1
+    if np.linalg.det(R2) < 0:
+        R2 *= -1
+
+    # Two possible translations
+    t = U[:, 2:3]
+    t1 = t   # translation = third column of U
+    t2 = -t1
+
 
     # Four possibilities
     Pr = [np.concatenate((R1, t1), axis=1),
